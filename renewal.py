@@ -1,0 +1,497 @@
+#!/usr/bin/python3
+"""Renewal: keeps your own iOS apps from expiring.
+
+IPAs live in a folder on this Mac or on a server, which is reached over SSH. When an app is about to
+expire, it is signed again with a fresh profile and installed over the old copy, which keeps its data.
+
+Copyright (c) 2026 Jake Watts. MIT licence, see LICENSE.
+"""
+import argparse, base64, contextlib, datetime as dt, fcntl, fnmatch, glob, hashlib, json, os, plistlib
+import re, shlex, shutil, subprocess, sys, tempfile
+
+HOME = os.path.expanduser("~")
+SUPPORT = os.path.join(HOME, "Library/Application Support/Renewal")
+WORK = os.path.join(HOME, "Library/Caches/Renewal")
+LOG = os.path.join(HOME, "Library/Logs/Renewal.log")
+CONFIG, STATE = os.path.join(SUPPORT, "config.json"), os.path.join(SUPPORT, "state.json")
+PROFILES = ("Library/Developer/Xcode/UserData/Provisioning Profiles", "Library/MobileDevice/Provisioning Profiles")
+DEFAULTS = {
+    "server": "",           # user@host, reached with an SSH key. Empty: keep the IPAs on this Mac
+    "folder": os.path.join(SUPPORT, "library"),
+    "devices": [],          # UDIDs to look after. Empty: every paired iPhone and iPad
+    "renew_days": 30,       # renew when this many days are left
+    "force_days": 7,        # with this many days left, renew even if the app is open
+    "certificate_days": 45, # warn about the signing certificate this early
+}
+
+
+class Problem(Exception):
+    pass
+
+
+# --- small helpers -----------------------------------------------------------
+def now():
+    return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, microsecond=0)
+
+def parse(text):
+    return dt.datetime.strptime(text[:19], "%Y-%m-%dT%H:%M:%S")
+
+def days(when):
+    return (when - now()).days
+
+def say(text):
+    print(text, flush=True)
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return {**default, **json.load(f)}
+    except FileNotFoundError:
+        return dict(default)
+
+def save(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".new", "w") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+    os.replace(path + ".new", path)
+
+def run(*cmd, **kw):
+    kw.setdefault("timeout", 900)
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+    except subprocess.TimeoutExpired:
+        raise Problem("%s took too long" % os.path.basename(cmd[0]))
+    if r.returncode:
+        lines = (r.stdout + b"\n" + r.stderr).decode(errors="replace").strip().splitlines()
+        errors = [l.strip() for l in lines if "error:" in l.lower()] or lines[-1:]
+        raise Problem("%s failed: %s" % (os.path.basename(cmd[0]), " / ".join(errors[:3]) or "no message"))
+    return r.stdout
+
+def notify(state, text):
+    """Shows a notification. The same text is repeated at most every three days."""
+    say("NOTE: " + text)
+    sent = state.setdefault("notified", {})
+    if text in sent and now() - parse(sent[text]) < dt.timedelta(days=3):
+        return
+    state["notified"] = {k: v for k, v in sent.items() if now() - parse(v) < dt.timedelta(days=30)}
+    state["notified"][text] = now().isoformat()
+    subprocess.run(["osascript", "-e", "on run a", "-e", 'display notification (item 1 of a) with title "Renewal"',
+                    "-e", "end run", text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+@contextlib.contextmanager
+def workdir():
+    os.makedirs(WORK, exist_ok=True)
+    path = tempfile.mkdtemp(dir=WORK)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+# --- server ------------------------------------------------------------------
+class Server:
+    def __init__(self, cfg):
+        self.host, self.folder = cfg["server"], cfg["folder"]
+
+    @property
+    def place(self):
+        return self.host or "this Mac"
+
+    def command(self, text):
+        if not self.host:
+            return ["/bin/sh", "-c", text]
+        return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", self.host, text]
+
+    def sh(self, text, **kw):
+        return run(*self.command(text), **kw)
+
+    def path(self, name):
+        return shlex.quote(self.folder + "/" + name)
+
+    def library(self):
+        out = self.sh("mkdir -p %s && cd %s && for f in *.json; do [ -f \"$f\" ] && cat \"$f\" && echo; done; true"
+                       % (shlex.quote(self.folder), shlex.quote(self.folder))).decode()
+        return {a["id"]: a for a in map(json.loads, filter(str.strip, out.splitlines()))}
+
+    def upload(self, ipa, meta):
+        name = meta["id"]
+        ipa_path, part, old, info = (self.path(name + s) for s in (".ipa", ".ipa.part", ".previous.ipa", ".json"))
+        with open(ipa, "rb") as f:
+            self.sh("mkdir -p %s && cat > %s" % (shlex.quote(self.folder), part), stdin=f, timeout=3600)
+        got = self.sh("sha256sum {0} 2>/dev/null || shasum -a 256 {0}".format(part), timeout=3600).decode().split()[0]
+        if got != meta["sha256"]:
+            raise Problem("the upload of %s was damaged" % meta["name"])
+        self.sh("if [ -f {0} ]; then mv {0} {1}; fi; mv {2} {0} && printf %s {3} > {4}".format(
+            ipa_path, old, part, shlex.quote(json.dumps(meta)), info))
+
+    def download(self, meta, dest):
+        if shutil.disk_usage(WORK).free < meta["unpacked"] * 3 + 500_000_000:
+            raise Problem("not enough free space on this Mac to renew %s" % meta["name"])
+        with open(dest, "wb") as f:
+            r = subprocess.run(self.command("cat " + self.path(meta["id"] + ".ipa")), stdout=f, stderr=subprocess.PIPE)
+        if r.returncode or sha(dest) != meta["sha256"]:
+            raise Problem("the download of %s failed or was damaged" % meta["name"])
+
+
+# --- devices -----------------------------------------------------------------
+def devicectl(*args, timeout=90):
+    with tempfile.NamedTemporaryFile(suffix=".json") as f:
+        run("xcrun", "devicectl", *args, "--timeout", str(timeout), "--json-output", f.name, timeout=timeout + 30)
+        return json.load(open(f.name)).get("result", {})
+
+def devices(cfg):
+    found = []
+    for d in devicectl("list", "devices")["devices"]:
+        hw = d.get("hardwareProperties", {})
+        if hw.get("reality") == "physical" and d["connectionProperties"].get("pairingState") == "paired":
+            if not cfg["devices"] or hw["udid"] in cfg["devices"]:
+                found.append((hw["udid"], d["deviceProperties"].get("name", hw["udid"])))
+    return found
+
+def installed(udid):
+    """The apps on a device and the date each app's newest profile runs out."""
+    apps = {a["bundleIdentifier"]: a for a in devicectl("device", "info", "apps", "--device", udid)["apps"]}
+    ends = {}
+    for p in devicectl("device", "profile", "list", "--device", udid, "--type", "provisioning").get("provisioningProfiles", []):
+        name, end = p["name"].rsplit(": ", 1)[-1], parse(p["expirationDate"])
+        ends[name] = max(end, ends.get(name, end))
+    return apps, ends
+
+def is_open(udid, app):
+    here = app["url"].rstrip("/") + "/"
+    return any(p.get("executable", "").startswith(here)
+               for p in devicectl("device", "info", "processes", "--device", udid).get("runningProcesses", []))
+
+
+# --- signing -----------------------------------------------------------------
+def info(app):
+    with open(os.path.join(app, "Info.plist"), "rb") as f:
+        return plistlib.load(f)
+
+def entitlements(bundle):
+    out = run("codesign", "-d", "--entitlements", "-", "--xml", bundle)
+    return plistlib.loads(out) if out.strip() else {}
+
+def certificate_end(der):
+    text = run("openssl", "x509", "-inform", "DER", "-noout", "-enddate", input=der).decode().strip().split("=", 1)[1]
+    return dt.datetime.strptime(" ".join(text.split()), "%b %d %H:%M:%S %Y GMT")
+
+def signer_end(app):
+    with tempfile.TemporaryDirectory() as d:
+        run("codesign", "-d", "--extract-certificates=" + os.path.join(d, "c"), app)
+        with open(os.path.join(d, "c0"), "rb") as f:
+            return certificate_end(f.read())
+
+def identities():
+    """Development certificates in the keychain that can sign: hash -> name."""
+    out = run("security", "find-identity", "-v", "-p", "codesigning").decode()
+    return {h: n for h, n in re.findall(r'([0-9A-F]{40}) "([^"]+)"', out) if n.startswith(("Apple Development", "iPhone Developer"))}
+
+def read_profile(path):
+    try:
+        return plistlib.loads(run("security", "cms", "-D", "-i", path))
+    except Exception:
+        return None
+
+def covers(profile, team, bundle_id, udid, wanted):
+    e = profile.get("Entitlements", {})
+    if team not in profile.get("TeamIdentifier", []) or not e.get("get-task-allow") or udid not in profile.get("ProvisionedDevices", []):
+        return False
+    if not fnmatch.fnmatchcase(team + "." + bundle_id, e.get("application-identifier", "")):
+        return False
+    def allowed(have, want):
+        if have == "*" or have == want:
+            return True
+        if isinstance(have, str) and isinstance(want, str):
+            return fnmatch.fnmatchcase(want, have)
+        if isinstance(want, list):
+            return isinstance(have, list) and all(any(allowed(h, w) for h in have) for w in want)
+        return isinstance(have, list) and any(allowed(h, want) for h in have)
+    skip = ("application-identifier", "get-task-allow", "aps-environment", "com.apple.developer.icloud-container-environment")
+    return all(k in e and (k in skip or allowed(e[k], v)) for k, v in wanted.items())
+
+def find_profile(team, bundle_id, udid, wanted):
+    """The best profile on this Mac: (end date, path, certificate hash, contents)."""
+    have, best = identities(), None
+    for folder in PROFILES:
+        for path in glob.glob(os.path.join(HOME, folder, "*.mobileprovision")):
+            p = read_profile(path)
+            if not p or not covers(p, team, bundle_id, udid, wanted):
+                continue
+            for der in p.get("DeveloperCertificates", []):
+                h = hashlib.sha1(der).hexdigest().upper()
+                if h in have:
+                    end = min(p["ExpirationDate"], certificate_end(der))
+                    if end > now() and (best is None or end > best[0]):
+                        best = (end, path, h, p)
+    return best
+
+PROJECT = """// !$*UTF8*$!
+{ archiveVersion = 1; classes = {}; objectVersion = 56; rootObject = A0; objects = {
+A0 = {isa = PBXProject; buildConfigurationList = A1; compatibilityVersion = "Xcode 14.0"; mainGroup = A2; productRefGroup = A2; projectDirPath = ""; projectRoot = ""; targets = (A3); };
+A1 = {isa = XCConfigurationList; buildConfigurations = (A4); defaultConfigurationName = Release; };
+A2 = {isa = PBXGroup; children = (A5, A6); sourceTree = "<group>"; };
+A3 = {isa = PBXNativeTarget; buildConfigurationList = A7; buildPhases = (A8); buildRules = (); dependencies = (); name = Empty; productName = Empty; productReference = A6; productType = "com.apple.product-type.application"; };
+A4 = {isa = XCBuildConfiguration; name = Release; buildSettings = {SDKROOT = iphoneos; }; };
+A5 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = main.c; sourceTree = "<group>"; };
+A6 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Empty.app; sourceTree = BUILT_PRODUCTS_DIR; };
+A7 = {isa = XCConfigurationList; buildConfigurations = (A9); defaultConfigurationName = Release; };
+A8 = {isa = PBXSourcesBuildPhase; files = (AA); };
+A9 = {isa = XCBuildConfiguration; name = Release; buildSettings = {CODE_SIGN_ENTITLEMENTS = app.entitlements; CODE_SIGN_STYLE = Automatic; DEVELOPMENT_TEAM = "@TEAM@"; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; PRODUCT_BUNDLE_IDENTIFIER = "@BUNDLE@"; PRODUCT_NAME = Empty; TARGETED_DEVICE_FAMILY = "1,2"; }; };
+AA = {isa = PBXBuildFile; fileRef = A5; };
+}; }
+"""
+
+def make_profile(team, bundle_id, udid, wanted):
+    """Has Xcode fetch a profile, by building an empty app with the same id and entitlements."""
+    own = ("application-identifier", "get-task-allow", "com.apple.developer.team-identifier", "keychain-access-groups")
+    with workdir() as d:
+        os.mkdir(d + "/Empty.xcodeproj")
+        with open(d + "/Empty.xcodeproj/project.pbxproj", "w") as f:
+            f.write(PROJECT.replace("@TEAM@", team).replace("@BUNDLE@", bundle_id))
+        with open(d + "/main.c", "w") as f:
+            f.write("int main(void) { return 0; }\n")
+        with open(d + "/app.entitlements", "wb") as f:
+            plistlib.dump({k: v for k, v in wanted.items() if k not in own}, f)
+        run("xcodebuild", "-project", d + "/Empty.xcodeproj", "-target", "Empty", "-configuration", "Release",
+            "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration",
+            "SYMROOT=" + d + "/out", "OBJROOT=" + d + "/obj", "build", cwd=d)
+
+def bundles(app):
+    """App extensions first, then the app: inner code has to be signed before outer code."""
+    found = [p for p in glob.glob(app + "/**/*.app", recursive=True) + glob.glob(app + "/**/*.appex", recursive=True)]
+    return sorted(found, key=len, reverse=True) + [app]
+
+def resign(app, team, udid, need_until):
+    """Signs the app again and returns the date it now runs until."""
+    plan = []
+    for b in bundles(app):
+        wanted = {k: v for k, v in entitlements(b).items() if k != "beta-reports-active"}
+        bundle_id = info(b)["CFBundleIdentifier"]
+        best = find_profile(team, bundle_id, udid, wanted)
+        if not best or best[0] < need_until:
+            say("  asking Apple for a new profile for %s" % bundle_id)
+            make_profile(team, bundle_id, udid, wanted)
+            best = find_profile(team, bundle_id, udid, wanted)
+        if not best or best[0] < need_until:
+            raise Problem("no profile that lasts longer is available for %s" % bundle_id)
+        plan.append((b, bundle_id, wanted, best))
+    inner = [p for p in glob.glob(app + "/**/*", recursive=True) if p.endswith((".framework", ".dylib")) and not os.path.islink(p)]
+    signer = plan[-1][3][2]
+    for path in sorted(inner, key=len, reverse=True):
+        run("codesign", "-f", "-s", signer, path)
+    for b, bundle_id, wanted, (_, profile, cert, contents) in plan:
+        allowed = contents["Entitlements"]
+        wanted.update({"application-identifier": team + "." + bundle_id, "get-task-allow": True})
+        if "aps-environment" in wanted:
+            wanted["aps-environment"] = allowed["aps-environment"]
+        shutil.copyfile(profile, os.path.join(b, "embedded.mobileprovision"))
+        with tempfile.NamedTemporaryFile(suffix=".plist") as f:
+            plistlib.dump(wanted, f)
+            f.flush()
+            run("xattr", "-cr", b)
+            run("codesign", "-f", "-s", cert, "--entitlements", f.name, "--generate-entitlement-der", b)
+    run("codesign", "--verify", "--deep", "--strict", app)
+    return min(p[3][0] for p in plan)
+
+
+# --- the work ----------------------------------------------------------------
+def unpack(ipa, d):
+    run("ditto", "-x", "-k", ipa, d)
+    apps = glob.glob(os.path.join(d, "Payload", "*.app"))
+    if len(apps) != 1:
+        raise Problem("%s does not hold one app" % os.path.basename(ipa))
+    return apps[0]
+
+def add(server, state, cfg, source):
+    source = os.path.abspath(source.rstrip("/"))
+    if not os.path.exists(source):
+        raise Problem("%s does not exist" % source)
+    with workdir() as d:
+        if source.endswith(".ipa"):
+            ipa, app = source, unpack(source, d)
+        else:
+            app, ipa = os.path.join(d, "Payload", os.path.basename(source)), os.path.join(d, "app.ipa")
+            run("ditto", "--norsrc", "--noextattr", source, app)
+        i, e = info(app), entitlements(app)
+        bundle_id = i["CFBundleIdentifier"]
+        if not re.fullmatch(r"[A-Za-z0-9.-]+", bundle_id) or "iPhoneOS" not in i.get("CFBundleSupportedPlatforms", ["iPhoneOS"]):
+            raise Problem("%s is not an iPhone or iPad app" % source)
+        if not e.get("application-identifier"):
+            raise Problem("%s is not signed. Renewal copies its permissions from the signed app" % source)
+        run("codesign", "--verify", "--deep", "--strict", app)
+        if ipa.startswith(d):
+            run("ditto", "-c", "-k", "--keepParent", os.path.join(d, "Payload"), ipa)
+        size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(app) for f in fs if not os.path.islink(os.path.join(r, f)))
+        meta = {"id": bundle_id, "name": i.get("CFBundleDisplayName") or i.get("CFBundleName") or bundle_id,
+                "version": i.get("CFBundleShortVersionString", "?"), "team": e["application-identifier"].split(".")[0],
+                "sha256": sha(ipa), "size": os.path.getsize(ipa), "unpacked": size,
+                "certificate_end": signer_end(app).isoformat(), "added": now().isoformat()}
+        say("Uploading %s (%.0f MB)" % (meta["name"], meta["size"] / 1e6))
+        server.upload(ipa, meta)
+    for seen in state.setdefault("installed", {}).values():
+        seen.pop(bundle_id, None)      # look at the device's copy afresh
+    say("Added %s. This copy is what devices get at the next renewal." % meta["name"])
+
+def survey(state, udid, library):
+    """Yields (app details, app on the device, end date, changed) for library apps on a device."""
+    apps, ends = installed(udid)
+    seen = state.setdefault("installed", {}).setdefault(udid, {})
+    for bundle_id, meta in sorted(library.items(), key=lambda x: x[1]["name"].lower()):
+        app = apps.get(bundle_id)
+        if not app:
+            seen.pop(bundle_id, None)
+            continue
+        # iOS puts an app in a new folder at each install, so a new folder means somebody else installed a build.
+        mine = seen.setdefault(bundle_id, {"url": app["url"], "certificate_end": meta["certificate_end"]})
+        end = min(ends.get(bundle_id) or ends.get("*") or parse(mine["certificate_end"]), parse(mine["certificate_end"]))
+        yield meta, app, end, mine["url"] != app["url"]
+
+def renew(server, state, cfg, udid, device, meta, app, end, force):
+    if not force and days(end) > cfg["force_days"] and is_open(udid, app):
+        say("  %s is open on %s. Trying again later" % (meta["name"], device))
+        return
+    say("  renewing %s on %s" % (meta["name"], device))
+    with workdir() as d:
+        ipa = os.path.join(d, "app.ipa")
+        server.download(meta, ipa)
+        path = unpack(ipa, d)
+        os.remove(ipa)
+        new_end = resign(path, meta["team"], udid, now() if force else end + dt.timedelta(days=1))
+        cert = signer_end(path)
+        devicectl("device", "install", "app", "--device", udid, path, timeout=600)
+    app = installed(udid)[0].get(meta["id"])
+    if not app:
+        raise Problem("%s is missing from %s after the install" % (meta["name"], device))
+    state["installed"][udid][meta["id"]] = {"url": app["url"], "certificate_end": cert.isoformat(), "renewed": now().isoformat()}
+    save(STATE, state)
+    say("  %s now runs until %s" % (meta["name"], new_end.date()))
+
+def check_certificate(state, cfg):
+    ends = []
+    have = identities()
+    pem = run("security", "find-certificate", "-a", "-p").decode()
+    for body in re.findall(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", pem, re.S):
+        der = base64.b64decode(body)
+        if hashlib.sha1(der).hexdigest().upper() in have:
+            ends.append(certificate_end(der))
+    if not ends or days(max(ends)) < cfg["certificate_days"]:
+        when = "has expired" if not ends else "expires on %s" % max(ends).date()
+        notify(state, "Your signing certificate %s. In Xcode: Settings > Accounts > Manage Certificates > + > Apple Development." % when)
+
+def check(server, state, cfg):
+    check_certificate(state, cfg)
+    library = server.library()
+    for udid, device in devices(cfg):
+        try:
+            found = list(survey(state, udid, library))
+        except Problem as e:
+            say("%s: not reachable (%s)" % (device, e))
+            last = state.setdefault("ends", {}).get(udid)
+            if last and days(parse(last)) < cfg["renew_days"] // 2:
+                notify(state, "%s has apps that expire on %s. Unlock it on the same Wi-Fi as this Mac." % (device, last[:10]))
+            continue
+        due = [f for f in found if days(f[2]) < cfg["renew_days"]]
+        say("%s: %d apps, %d due" % (device, len(found), len(due)))
+        for meta, app, end, changed in due:
+            if changed:
+                notify(state, "%s on %s has a different build from the library. Run 'renewal add' with that build." % (meta["name"], device))
+                continue
+            try:
+                renew(server, state, cfg, udid, device, meta, app, end, False)
+            except Problem as e:
+                notify(state, "Could not renew %s on %s: %s" % (meta["name"], device, e))
+        try:
+            left = [f[2] for f in survey(state, udid, library)]
+            state.setdefault("ends", {})[udid] = min(left).isoformat() if left else None
+        except Problem:
+            pass
+
+def status(server, state, cfg):
+    library = server.library()
+    say("Library: %d apps, %.0f MB on %s" % (len(library), sum(a["size"] for a in library.values()) / 1e6, server.place))
+    for udid, device in devices(cfg):
+        say("\n%s  %s" % (device, udid))
+        try:
+            for meta, _, end, changed in survey(state, udid, library):
+                say("  %-20s %s  %4d days%s" % (meta["name"], end.date(), days(end), "  build differs from the library" if changed else ""))
+        except Problem as e:
+            say("  not reachable: %s" % e)
+
+def main():
+    ap = argparse.ArgumentParser(prog="renewal", description="Keeps your own iOS apps from expiring.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="show apps, devices and dates")
+    sub.add_parser("check", help="renew what is due; the background job runs this")
+    a = sub.add_parser("add", help="put a signed .app or .ipa in the library")
+    a.add_argument("files", nargs="+")
+    c = sub.add_parser("library", help="show or set where the IPAs are kept")
+    c.add_argument("folder", nargs="?")
+    c.add_argument("--server", default="", help="user@host; leave out for a folder on this Mac")
+    r = sub.add_parser("renew", help="renew one app now, due or not")
+    r.add_argument("id")
+    r.add_argument("--device", help="UDID; default: every device that has the app")
+    args = ap.parse_args()
+
+    os.makedirs(SUPPORT, exist_ok=True)
+    os.makedirs(WORK, exist_ok=True)
+    cfg = load(CONFIG, DEFAULTS)
+    if args.cmd == "library":
+        if args.folder:
+            folder = args.folder if args.server else os.path.abspath(os.path.expanduser(args.folder))
+            Server({"server": args.server, "folder": folder}).library()      # fails here if it cannot be reached
+            save(CONFIG, {**load(CONFIG, {}), "server": args.server, "folder": folder})
+            cfg = load(CONFIG, DEFAULTS)
+        say("%s on %s" % (cfg["folder"], cfg["server"] or "this Mac"))
+        return 0
+    with open(os.path.join(SUPPORT, "lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if args.cmd == "check" else 0))
+        except BlockingIOError:
+            say("Renewal is already running")
+            return 0
+        state, server, bad = load(STATE, {}), Server(cfg), 0
+        if args.cmd == "check":
+            say("--- %s" % dt.datetime.now().strftime("%Y-%m-%d %H:%M"))
+        try:
+            if args.cmd == "status":
+                status(server, state, cfg)
+            elif args.cmd == "check":
+                check(server, state, cfg)
+            elif args.cmd == "add":
+                for f in args.files:
+                    try:
+                        add(server, state, cfg, f)
+                    except Problem as e:
+                        say("ERROR: %s" % e)
+                        bad = 1
+            else:
+                meta, hits = server.library().get(args.id), 0
+                if not meta:
+                    raise Problem("%s is not in the library" % args.id)
+                for udid, device in devices(cfg):
+                    if args.device in (None, udid):
+                        for m, app, end, _ in survey(state, udid, {args.id: meta}):
+                            hits += 1
+                            renew(server, state, cfg, udid, device, m, app, end, True)
+                if not hits:
+                    raise Problem("no reachable device has %s" % args.id)
+        except Problem as e:
+            say("ERROR: %s" % e)
+            bad = 1
+        finally:
+            save(STATE, state)
+    return bad
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Problem as e:
+        sys.exit("ERROR: %s" % e)
