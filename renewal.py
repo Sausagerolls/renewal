@@ -8,17 +8,20 @@ Copyright (c) 2026 Jake Watts. MIT licence, see LICENSE.
 """
 import argparse, base64, contextlib, datetime as dt, fcntl, fnmatch, glob, hashlib, json, os, plistlib
 import re, shlex, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
 SUPPORT = os.path.join(HOME, "Library/Application Support/Renewal")
 WORK = os.path.join(HOME, "Library/Caches/Renewal")
 LOG = os.path.join(HOME, "Library/Logs/Renewal.log")
 CONFIG, STATE = os.path.join(SUPPORT, "config.json"), os.path.join(SUPPORT, "state.json")
+SNAPSHOT = os.path.join(SUPPORT, "status.json")      # what the app shows
 PROFILES = ("Library/Developer/Xcode/UserData/Provisioning Profiles", "Library/MobileDevice/Provisioning Profiles")
 DEFAULTS = {
     "server": "",           # user@host, reached with an SSH key. Empty: keep the IPAs on this Mac
     "folder": os.path.join(SUPPORT, "library"),
     "devices": [],          # UDIDs to look after. Empty: every paired iPhone and iPad
+    "ignored": [],          # UDIDs to leave alone
     "renew_days": 30,       # renew when this many days are left
     "force_days": 7,        # with this many days left, renew even if the app is open
     "certificate_days": 45, # warn about the signing certificate this early
@@ -146,14 +149,19 @@ def devicectl(*args, timeout=90):
         run("xcrun", "devicectl", *args, "--timeout", str(timeout), "--json-output", f.name, timeout=timeout + 30)
         return json.load(open(f.name)).get("result", {})
 
-def devices(cfg):
+def paired():
     found = []
     for d in devicectl("list", "devices")["devices"]:
         hw = d.get("hardwareProperties", {})
         if hw.get("reality") == "physical" and d["connectionProperties"].get("pairingState") == "paired":
-            if not cfg["devices"] or hw["udid"] in cfg["devices"]:
-                found.append((hw["udid"], d["deviceProperties"].get("name", hw["udid"])))
+            found.append((hw["udid"], d["deviceProperties"].get("name", hw["udid"])))
     return found
+
+def monitored(cfg, udid):
+    return udid not in cfg["ignored"] and (not cfg["devices"] or udid in cfg["devices"])
+
+def devices(cfg):
+    return [d for d in paired() if monitored(cfg, d[0])]
 
 def installed(udid):
     """The apps on a device and the date each app's newest profile runs out."""
@@ -340,9 +348,9 @@ def add(server, state, cfg, source):
         seen.pop(bundle_id, None)      # look at the device's copy afresh
     say("Added %s. This copy is what devices get at the next renewal." % meta["name"])
 
-def survey(state, udid, library):
+def survey(state, udid, library, found=None):
     """Yields (app details, app on the device, end date, changed) for library apps on a device."""
-    apps, ends = installed(udid)
+    apps, ends = found or installed(udid)
     seen = state.setdefault("installed", {}).setdefault(udid, {})
     for bundle_id, meta in sorted(library.items(), key=lambda x: x[1]["name"].lower()):
         app = apps.get(bundle_id)
@@ -374,17 +382,52 @@ def renew(server, state, cfg, udid, device, meta, app, end, force):
     save(STATE, state)
     say("  %s now runs until %s" % (meta["name"], new_end.date()))
 
-def check_certificate(state, cfg):
-    ends = []
-    have = identities()
+def newest_certificate():
+    """The end date of the development certificate that lasts longest, or None."""
+    ends, have = [], identities()
     pem = run("security", "find-certificate", "-a", "-p").decode()
     for body in re.findall(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", pem, re.S):
         der = base64.b64decode(body)
         if hashlib.sha1(der).hexdigest().upper() in have:
             ends.append(certificate_end(der))
-    if not ends or days(max(ends)) < cfg["certificate_days"]:
-        when = "has expired" if not ends else "expires on %s" % max(ends).date()
+    return max(ends) if ends else None
+
+def check_certificate(state, cfg):
+    end = newest_certificate()
+    if not end or days(end) < cfg["certificate_days"]:
+        when = "expires on %s" % end.date() if end else "has expired"
         notify(state, "Your signing certificate %s. In Xcode: Settings > Accounts > Manage Certificates > + > Apple Development." % when)
+
+def stamp(when):
+    return when.isoformat() + "Z" if when else None
+
+def snapshot(server, state, cfg, checked=False):
+    """Looks at the library and every device and saves what the app shows. A device out of reach keeps what was seen last."""
+    old = load(SNAPSHOT, {})
+    library, before = server.library(), {d["udid"]: d for d in old.get("devices", [])}
+    def look(device):
+        udid, name = device
+        last = before.get(udid, {})
+        entry = {"udid": udid, "name": name, "monitored": monitored(cfg, udid), "reachable": False, "seen": last.get("seen"),
+                 "apps": last.get("apps", []), "others": last.get("others", [])}
+        if not entry["monitored"]:
+            return entry
+        try:
+            apps = installed(udid)
+            entry["apps"] = [{"id": m["id"], "name": m["name"], "version": m["version"], "end": stamp(end), "changed": changed}
+                             for m, _, end, changed in survey(state, udid, library, apps)]
+            entry["others"] = sorted((a.get("name", i) for i, a in apps[0].items() if a.get("builtByDeveloper") and i not in library), key=str.lower)
+            entry.update(reachable=True, seen=stamp(now()))
+        except Problem:
+            pass
+        return entry
+    with ThreadPoolExecutor(4) as pool:
+        found = list(pool.map(look, paired()))
+    result = {"time": stamp(now()), "last_check": stamp(now()) if checked else old.get("last_check"), "certificate_end": stamp(newest_certificate()),
+              "place": server.place, "folder": server.folder, "renew_days": cfg["renew_days"], "devices": found,
+              "library": [{"id": m["id"], "name": m["name"], "version": m["version"], "size": m["size"]} for m in sorted(library.values(), key=lambda m: m["name"].lower())]}
+    save(SNAPSHOT, result)
+    return result
 
 def check(server, state, cfg):
     check_certificate(state, cfg)
@@ -408,28 +451,35 @@ def check(server, state, cfg):
                 renew(server, state, cfg, udid, device, meta, app, end, False)
             except Problem as e:
                 notify(state, "Could not renew %s on %s: %s" % (meta["name"], device, e))
-        try:
-            left = [f[2] for f in survey(state, udid, library)]
-            state.setdefault("ends", {})[udid] = min(left).isoformat() if left else None
-        except Problem:
-            pass
+    for d in snapshot(server, state, cfg, checked=True)["devices"]:
+        if d["reachable"]:
+            state.setdefault("ends", {})[d["udid"]] = min((a["end"] for a in d["apps"]), default=None)
 
 def status(server, state, cfg):
-    library = server.library()
-    say("Library: %d apps, %.0f MB on %s" % (len(library), sum(a["size"] for a in library.values()) / 1e6, server.place))
-    for udid, device in devices(cfg):
-        say("\n%s  %s" % (device, udid))
-        try:
-            for meta, _, end, changed in survey(state, udid, library):
-                say("  %-20s %s  %4d days%s" % (meta["name"], end.date(), days(end), "  build differs from the library" if changed else ""))
-        except Problem as e:
-            say("  not reachable: %s" % e)
+    now_seen = snapshot(server, state, cfg)
+    say("Library: %d apps, %.0f MB on %s" % (len(now_seen["library"]), sum(a["size"] for a in now_seen["library"]) / 1e6, server.place))
+    for d in now_seen["devices"]:
+        say("\n%s  %s%s" % (d["name"], d["udid"], "" if d["reachable"] else "  not monitored" if not d["monitored"] else "  not reachable; last seen %s" % (d["seen"] or "never")[:10]))
+        for a in d["apps"] if d["monitored"] else []:
+            end = parse(a["end"])
+            say("  %-20s %s  %4d days%s" % (a["name"], end.date(), days(end), "  build differs from the library" if a["changed"] else ""))
+
+def watch(cfg, udid, on):
+    if udid not in [d[0] for d in paired()]:
+        raise Problem("no paired device has the UDID %s" % udid)
+    mine = load(CONFIG, {})
+    mine["ignored"] = [u for u in cfg["ignored"] if u != udid] + ([] if on else [udid])
+    if on and cfg["devices"] and udid not in cfg["devices"]:
+        mine["devices"] = cfg["devices"] + [udid]
+    save(CONFIG, mine)
 
 def main():
     ap = argparse.ArgumentParser(prog="renewal", description="Keeps your own iOS apps from expiring.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="show apps, devices and dates")
     sub.add_parser("check", help="renew what is due; the background job runs this")
+    for name, text in (("monitor", "look after a device; every paired device is at first"), ("ignore", "leave a device alone")):
+        sub.add_parser(name, help=text).add_argument("udid")
     a = sub.add_parser("add", help="put a signed .app or .ipa in the library")
     a.add_argument("files", nargs="+")
     c = sub.add_parser("library", help="show or set where the IPAs are kept")
@@ -463,6 +513,8 @@ def main():
         try:
             if args.cmd == "status":
                 status(server, state, cfg)
+            elif args.cmd in ("monitor", "ignore"):
+                watch(cfg, args.udid, args.cmd == "monitor")
             elif args.cmd == "check":
                 check(server, state, cfg)
             elif args.cmd == "add":
