@@ -13,7 +13,7 @@ struct Snapshot: Codable {
         var id: String, name: String, version: String, end: Date, changed: Bool
         var days: Int { Int((end.timeIntervalSinceNow / 86400).rounded(.down)) }
     }
-    struct Stored: Codable, Identifiable { var id: String, name: String, version: String, size: Int }
+    struct Stored: Codable, Identifiable { var id: String, name: String, version: String, size: Int, icon: String?, files: Int? }
 
     var time: Date, last_check: Date?, certificate_end: Date?
     var place: String, folder: String, renew_days: Int
@@ -31,6 +31,7 @@ final class Model: ObservableObject {
 
     nonisolated static let support = NSHomeDirectory() + "/Library/Application Support/Renewal"
     nonisolated static let tool = support + "/renewal.py"
+    private var icons: [String: NSImage] = [:]
     static let log = NSHomeDirectory() + "/Library/Logs/Renewal.log"
     static let service = "io.github.sausagerolls.renewal"
 
@@ -77,11 +78,27 @@ final class Model: ObservableObject {
         if let data = FileManager.default.contents(atPath: Self.support + "/status.json"), let new = try? decoder.decode(Snapshot.self, from: data) { snapshot = new }
     }
 
+    /// The icon of an app in the library. Its file has a new name when the app changes.
+    func icon(_ id: String) -> NSImage? {
+        guard let path = snapshot?.library.first(where: { $0.id == id })?.icon else { return nil }
+        if let known = icons[path] { return known }
+        let image = NSImage(contentsOfFile: path)
+        icons[path] = image
+        return image
+    }
+
+    func files(_ id: String) -> Int { snapshot?.library.first { $0.id == id }?.files ?? 0 }
+    func missing(on device: Snapshot.Device) -> [Snapshot.Stored] { snapshot?.library.filter { app in !device.apps.contains { $0.id == app.id } } ?? [] }
+
     func refresh() { run("Looking at your devices…", [["status"]]) }
     func check() { run("Checking what is due…", [["check"]]) }
     func monitor(_ device: Snapshot.Device, _ on: Bool) { run("Saving…", [[on ? "monitor" : "ignore", device.udid], ["status"]]) }
     func renew(_ app: Snapshot.Installed, on device: Snapshot.Device) {
         run("Renewing \(app.name) on \(device.name)…", [["renew", app.id, "--device", device.udid], ["status"]])
+    }
+    func install(_ id: String, _ name: String, on device: Snapshot.Device, filesOnly: Bool) {
+        run(filesOnly ? "Putting back the game files of \(name)…" : "Installing \(name) on \(device.name)…",
+            [["install", id, "--device", device.udid] + (filesOnly ? ["--files-only"] : []), ["status"]])
     }
     func add(_ files: [URL]) {
         guard !files.isEmpty else { return }
@@ -110,7 +127,10 @@ final class Model: ObservableObject {
         Task {
             var errors: [String] = []
             for command in commands {
-                let (code, text) = await Self.launch("/usr/bin/python3", [Self.tool] + command)
+                let (code, text) = await Self.launch("/usr/bin/python3", [Self.tool] + command) { line in
+                    // A long job says how far it is in lines that start with two spaces.
+                    if line.hasPrefix("  ") { Task { @MainActor in if self.activity != nil { self.activity = line.trimmingCharacters(in: .whitespaces).capitalizedFirst } } }
+                }
                 let lines = text.split(separator: "\n").map(String.init)
                 let found = lines.filter { $0.hasPrefix("ERROR: ") }.map { String($0.dropFirst(7)) }
                 errors += found.isEmpty && code != 0 ? [lines.last ?? "renewal.py stopped."] : found
@@ -125,7 +145,7 @@ final class Model: ObservableObject {
         }
     }
 
-    private nonisolated static func launch(_ path: String, _ arguments: [String]) async -> (Int32, String) {
+    private nonisolated static func launch(_ path: String, _ arguments: [String], line: (@Sendable (String) -> Void)? = nil) async -> (Int32, String) {
         await Task.detached {
             let process = Process(), pipe = Pipe()
             process.executableURL = URL(fileURLWithPath: path)
@@ -134,9 +154,20 @@ final class Model: ObservableObject {
             process.standardError = pipe
             process.standardInput = FileHandle.nullDevice
             do { try process.run() } catch { return (1, "ERROR: " + error.localizedDescription) }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            var data = Data(), start = 0
+            while case let more = pipe.fileHandleForReading.availableData, !more.isEmpty {
+                data.append(more)
+                while let end = data[start...].firstIndex(of: 10) {
+                    line?(String(decoding: data[start..<end], as: UTF8.self))
+                    start = end + 1
+                }
+            }
             process.waitUntilExit()
             return (process.terminationStatus, String(decoding: data, as: UTF8.self))
         }.value
     }
+}
+
+private extension String {
+    var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
 }

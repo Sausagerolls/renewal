@@ -3,11 +3,12 @@
 
 IPAs live in a folder on this Mac or on a server, which is reached over SSH. When an app is about to
 expire, it is signed again with a fresh profile and installed over the old copy, which keeps its data.
+The library can also hold the files an app needs, such as a game's, to install both on a device again.
 
 Copyright (c) 2026 Jake Watts. MIT licence, see LICENSE.
 """
 import argparse, base64, contextlib, datetime as dt, fcntl, fnmatch, glob, hashlib, json, os, plistlib
-import re, shlex, shutil, subprocess, sys, tempfile
+import re, shlex, shutil, subprocess, sys, tarfile, tempfile, time, unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
@@ -16,6 +17,8 @@ WORK = os.path.join(HOME, "Library/Caches/Renewal")
 LOG = os.path.join(HOME, "Library/Logs/Renewal.log")
 CONFIG, STATE = os.path.join(SUPPORT, "config.json"), os.path.join(SUPPORT, "state.json")
 SNAPSHOT = os.path.join(SUPPORT, "status.json")      # what the app shows
+ICONS = os.path.join(SUPPORT, "icons")
+CHUNK = 1_000_000_000                                # game files travel in parts of about this size
 PROFILES = ("Library/Developer/Xcode/UserData/Provisioning Profiles", "Library/MobileDevice/Provisioning Profiles")
 DEFAULTS = {
     "server": "",           # user@host, reached with an SSH key. Empty: keep the IPAs on this Mac
@@ -25,6 +28,8 @@ DEFAULTS = {
     "renew_days": 30,       # renew when this many days are left
     "force_days": 7,        # with this many days left, renew even if the app is open
     "certificate_days": 45, # warn about the signing certificate this early
+    "store_files": None,    # keep the game files that build scripts offer. None: only if the library is on a server
+    "work_folder": "",      # where apps and game files are unpacked, on a Mac disk. Empty, or not there: ~/Library/Caches/Renewal
 }
 
 
@@ -81,14 +86,35 @@ def notify(state, text):
     subprocess.run(["osascript", "-e", "on run a", "-e", 'display notification (item 1 of a) with title "Renewal"',
                     "-e", "end run", text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+def workplace():
+    """The folder to unpack in: work_folder if its disk is there and can be used, else the caches."""
+    chosen = load(CONFIG, DEFAULTS)["work_folder"]
+    for folder in filter(None, (chosen and os.path.isdir(os.path.dirname(chosen.rstrip("/"))) and chosen, WORK)):
+        try:
+            os.makedirs(folder, exist_ok=True)
+            tempfile.TemporaryFile(dir=folder).close()
+            return folder
+        except OSError:
+            pass
+    raise Problem("%s cannot be written to" % WORK)
+
 @contextlib.contextmanager
 def workdir():
-    os.makedirs(WORK, exist_ok=True)
-    path = tempfile.mkdtemp(dir=WORK)
+    path = tempfile.mkdtemp(dir=workplace())
     try:
         yield path
     finally:
         shutil.rmtree(path, ignore_errors=True)
+
+class Hashing:
+    """A file that is hashed while it is read."""
+    def __init__(self, file):
+        self.file, self.hash = file, hashlib.sha256()
+
+    def read(self, n=-1):
+        block = self.file.read(n)
+        self.hash.update(block)
+        return block
 
 def sha(path):
     h = hashlib.sha256()
@@ -135,12 +161,74 @@ class Server:
             ipa_path, old, part, shlex.quote(json.dumps(meta)), info))
 
     def download(self, meta, dest):
-        if shutil.disk_usage(WORK).free < meta["unpacked"] * 3 + 500_000_000:
+        if shutil.disk_usage(os.path.dirname(dest)).free < meta["unpacked"] * 3 + 500_000_000:
             raise Problem("not enough free space on this Mac to renew %s" % meta["name"])
         with open(dest, "wb") as f:
             r = subprocess.run(self.command("cat " + self.path(meta["id"] + ".ipa")), stdout=f, stderr=subprocess.PIPE)
         if r.returncode or sha(dest) != meta["sha256"]:
             raise Problem("the download of %s failed or was damaged" % meta["name"])
+
+    # An app's game files are in <id>.data, with the paths they have in the app's Documents folder. <id>.files lists them.
+    def files(self):
+        """The stored game files: app id -> {path: [size, sha256, date]}."""
+        out = self.sh("cd %s && for f in *.files; do [ -f \"$f\" ] && cat \"$f\" && echo; done; true" % shlex.quote(self.folder)).decode()
+        return {a["id"]: a["files"] for a in map(json.loads, filter(str.strip, out.splitlines()))}
+
+    def free(self):
+        return int(self.sh("df -Pk %s | tail -1" % shlex.quote(self.folder)).decode().rsplit("%", 1)[0].split()[-2]) * 1024
+
+    def put_files(self, bundle_id, batch, files):
+        """Stores [(path, source)] and adds them to `files`. A file that is replaced moves to <id>.data.previous."""
+        names = "new=%s home=%s old=%s; " % tuple(self.path(bundle_id + s) for s in (".data.new", ".data", ".data.previous"))
+        added = {}
+        with tempfile.TemporaryFile() as errors:
+            p = subprocess.Popen(self.command(names + 'rm -rf "$new" && mkdir -p "$new" "$home" && tar -xof - -C "$new"'),
+                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors)
+            try:
+                with p.stdin, tarfile.open(fileobj=p.stdin, mode="w|", format=tarfile.GNU_FORMAT) as tar:
+                    for path, source in batch:
+                        with open(source, "rb") as f:
+                            item, data, stat = tarfile.TarInfo(path), Hashing(f), os.fstat(f.fileno())
+                            item.size, item.mtime = stat.st_size, int(stat.st_mtime)
+                            tar.addfile(item, data)
+                        added[path] = [item.size, data.hash.hexdigest(), item.mtime]
+            except BrokenPipeError:
+                pass
+            except BaseException:
+                p.kill()
+                raise
+            finally:
+                code = p.wait()
+            if code or len(added) != len(batch):
+                errors.seek(0)
+                raise Problem("the game files could not be stored: %s" % (errors.read().decode(errors="replace").strip().splitlines() or ["the connection was lost"])[-1])
+        out = self.sh(names + 'cd "$new" && if command -v sha256sum >/dev/null; then s=sha256sum; else s="shasum -a 256"; fi; find . -type f -exec $s {} +', timeout=3600)
+        got = {line[68:]: line[:64] for line in out.decode().splitlines()}      # "<hash>  ./<path>"
+        if got != {path: entry[1] for path, entry in added.items()}:
+            raise Problem("the upload of the game files was damaged. Try again")
+        self.sh(names + """cd "$new" && find . -type f | while IFS= read -r f; do
+            d=$(dirname "$f"); mkdir -p "$home/$d"
+            if [ -f "$home/$f" ]; then mkdir -p "$old/$d" && mv -f "$home/$f" "$old/$f" || exit 1; fi
+            mv "$f" "$home/$f" || exit 1
+            done && rm -rf "$new" """, timeout=3600)
+        files.update(added)
+        self.save_files(bundle_id, files)
+
+    def save_files(self, bundle_id, files):
+        self.sh("cat > {0}.part && mv {0}.part {0}".format(self.path(bundle_id + ".files")), input=json.dumps({"id": bundle_id, "files": files}).encode())
+
+    def get_files(self, bundle_id, names, files, dest):
+        with tempfile.TemporaryFile() as listing:
+            listing.write("".join("./%s\n" % n for n in names).encode())
+            listing.seek(0)
+            sender = subprocess.Popen(self.command("tar -cf - -C %s -T -" % self.path(bundle_id + ".data")), stdin=listing, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            taker = subprocess.run(["tar", "-xf", "-", "-C", dest], stdin=sender.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            sender.stdout.close()
+            sent = sender.wait()
+        for n in names:
+            path = os.path.join(dest, n)
+            if not os.path.isfile(path) or sha(path) != files[n][1]:
+                raise Problem("the stored copy of %s is %s" % (n, "damaged" if os.path.isfile(path) and not (sent or taker.returncode) else "missing, or the connection was lost"))
 
 
 # --- devices -----------------------------------------------------------------
@@ -318,6 +406,37 @@ def unpack(ipa, d):
         raise Problem("%s does not hold one app" % os.path.basename(ipa))
     return apps[0]
 
+def icon_path(meta):
+    return os.path.join(ICONS, "%s-%s.png" % (meta["id"], meta["sha256"][:12]))
+
+def save_icon(meta, app):
+    """Keeps the app's icon as an ordinary PNG for the window. An empty file means that the app has none."""
+    target, i, names = icon_path(meta), info(app), set()
+    for key in ("CFBundleIcons", "CFBundleIcons~ipad"):
+        names.update(i.get(key, {}).get("CFBundlePrimaryIcon", {}).get("CFBundleIconFiles", []))
+    names.update(i.get("CFBundleIconFiles", []))
+    found = [os.path.join(app, f) for f in os.listdir(app) if f.endswith(".png") and f.startswith(tuple(n[:-4] if n.endswith(".png") else n for n in names))]
+    os.makedirs(ICONS, exist_ok=True)
+    for old in os.listdir(ICONS):
+        if re.fullmatch(re.escape(meta["id"]) + r"-[0-9a-f]{12}\.png", old):
+            os.remove(os.path.join(ICONS, old))
+    try:
+        run("sips", "-s", "format", "png", max(found, key=os.path.getsize), "--out", target)
+    except (Problem, ValueError):
+        open(target, "w").close()
+
+def icon(server, meta):
+    """The path of the app's icon, or None. An app that was added without one is fetched once to get it."""
+    path = icon_path(meta)
+    if not os.path.exists(path):
+        try:
+            with workdir() as d:
+                server.download(meta, d + "/app.ipa")
+                save_icon(meta, unpack(d + "/app.ipa", d))
+        except (Problem, OSError) as e:
+            say("No icon for %s: %s" % (meta["name"], e))
+    return path if os.path.exists(path) and os.path.getsize(path) else None
+
 def add(server, state, cfg, source):
     source = os.path.abspath(source.rstrip("/"))
     if not os.path.exists(source):
@@ -344,9 +463,129 @@ def add(server, state, cfg, source):
                 "certificate_end": signer_end(app).isoformat(), "added": now().isoformat()}
         say("Uploading %s (%.0f MB)" % (meta["name"], meta["size"] / 1e6))
         server.upload(ipa, meta)
+        save_icon(meta, app)
     for seen in state.setdefault("installed", {}).values():
         seen.pop(bundle_id, None)      # look at the device's copy afresh
     say("Added %s. This copy is what devices get at the next renewal." % meta["name"])
+
+def gigabytes(size):
+    return "%.1f GB" % (size / 1e9) if size >= 1e8 else "%.1f MB" % (size / 1e6)
+
+def parts(names, size, limit):
+    """Splits names into lists of about `limit` bytes at most. A larger file gets a list of its own."""
+    out, total = [], 0
+    for n in names:
+        if not out or total + size(n) > limit:
+            out.append([])
+            total = 0
+        out[-1].append(n)
+        total += size(n)
+    return out
+
+def folder_files(folder, to=""):
+    """Every file in a folder as (path in Documents, source)."""
+    if not os.path.isdir(folder):
+        raise Problem("%s is not a folder" % folder)
+    found = [os.path.join(r, f) for r, _, fs in os.walk(folder) for f in fs if not f.startswith("._") and f != ".DS_Store"]
+    return [(os.path.join(to, os.path.relpath(f, folder)), f) for f in found if os.path.isfile(f)]
+
+def listed_files(lines):
+    """Lines of "source<TAB>path in Documents", as the build scripts send them."""
+    out = []
+    for line in filter(None, (l.rstrip("\n") for l in lines)):
+        source, tab, path = line.partition("\t")
+        if not tab:
+            raise Problem("not a source, a tab and a path: %s" % line)
+        out.append((path, source))
+    return out
+
+def keep_files(server, bundle_id, pairs):
+    """Puts an app's game files in the library. Files that are there already are not sent again, and none are removed."""
+    meta = server.library().get(bundle_id)
+    if not meta:
+        raise Problem("%s is not in the library. Add the app first" % bundle_id)
+    pairs = dict(pairs)
+    if not pairs:
+        raise Problem("there are no files to store")
+    for path, source in pairs.items():
+        if path.startswith(("/", "-")) or os.path.normpath(path) != path or ".." in path.split("/") or re.search(r"[\\\n\r\t]", path):
+            raise Problem("%s cannot be stored under this name" % path)
+        if not os.path.isfile(source):
+            raise Problem("%s does not exist" % source)
+    files, todo, touched = server.files().get(bundle_id, {}), [], False
+    for path, source in sorted(pairs.items()):
+        stat, have = os.stat(source), files.get(path)
+        if have and have[0] == stat.st_size:
+            if have[2] == int(stat.st_mtime):
+                continue
+            if sha(source) == have[1]:
+                have[2], touched = int(stat.st_mtime), True
+                continue
+        todo.append(path)
+    changed = [p for p in todo if p in files]
+    total, done = sum(os.path.getsize(pairs[p]) for p in todo), 0
+    if todo and server.free() < total + 1_000_000_000:
+        raise Problem("not enough space on %s for the game files of %s: they need %s" % (server.place, meta["name"], gigabytes(total)))
+    for batch in parts(todo, lambda p: os.path.getsize(pairs[p]), CHUNK):
+        say("  storing game files: %s of %s" % (gigabytes(done), gigabytes(total)))
+        server.put_files(bundle_id, [(p, pairs[p]) for p in batch], files)
+        done += sum(files[p][0] for p in batch)
+    if touched and not todo:
+        server.save_files(bundle_id, files)
+    if changed:
+        say("%d stored files were different, such as %s. The earlier ones are in %s.data.previous." % (len(changed), changed[0], bundle_id))
+    say("Game files of %s: %d stored, %d new, %s in all" % (meta["name"], len(files), len(todo) - len(changed), gigabytes(sum(f[0] for f in files.values()))))
+
+def composed(path):
+    return unicodedata.normalize("NFC", path)       # a device may spell an accented letter as two characters
+
+def again(action):
+    """Devices drop a connection now and then, so an action gets four tries."""
+    for wait in (3, 6, 9):
+        try:
+            return action()
+        except Problem:
+            time.sleep(wait)
+    return action()
+
+def device_files(udid, bundle_id):
+    """The files in an app's Documents folder: composed path -> size."""
+    # The whole container is listed: asking for Documents alone fails in the same way when it is not there and when the device is busy.
+    found = again(lambda: devicectl("device", "info", "files", "--device", udid, "--domain-type", "appDataContainer", "--domain-identifier", bundle_id))
+    return {composed(f["relativePath"][10:]): f.get("metadata", {}).get("size") for f in found.get("files", []) if f["relativePath"].startswith("Documents/")}
+
+def put_back(server, udid, device, meta):
+    """Copies the stored game files that a device lacks into the app's Documents folder."""
+    files = server.files().get(meta["id"], {})
+    if not files:
+        say("  the library has no game files for %s" % meta["name"])
+        return
+    def missing():
+        there = device_files(udid, meta["id"])
+        return sorted(p for p, f in files.items() if there.get(composed(p)) != f[0])
+    todo = missing()
+    total, done, size = sum(files[p][0] for p in todo), 0, lambda p: files[p][0]
+    work = workplace()
+    while todo:
+        room = shutil.disk_usage(work).free - 500_000_000
+        batch = parts(todo, size, min(CHUNK, room))[0]
+        if sum(map(size, batch)) > room:
+            raise Problem("not enough free space in %s: the next file needs %s. Free some, or set work_folder to a folder on another disk" % (work, gigabytes(sum(map(size, batch)) + 500_000_000)))
+        say("  copying game files to %s: %s of %s" % (device, gigabytes(done), gigabytes(total)))
+        with workdir() as d:
+            server.get_files(meta["id"], batch, files, d)
+            for name in sorted(os.listdir(d)):
+                try:
+                    again(lambda: devicectl("device", "copy", "to", "--device", udid, "--source", os.path.join(d, name), "--destination", "Documents/" + name,
+                                            "--domain-type", "appDataContainer", "--domain-identifier", meta["id"], timeout=3600))
+                except Problem as e:
+                    raise Problem("%s. Keep %s unlocked and connected, then try again: finished files are not copied twice" % (e, device))
+        done += sum(map(size, batch))
+        todo = todo[len(batch):]
+    lost = missing()
+    if lost:
+        raise Problem("%d game files did not arrive on %s. Try again: finished files are not copied twice" % (len(lost), device))
+    say("  %s has its game files: %d files, %s, %s copied" % (meta["name"], len(files), gigabytes(sum(map(size, files))), gigabytes(total)))
 
 def survey(state, udid, library, found=None):
     """Yields (app details, app on the device, end date, changed) for library apps on a device."""
@@ -367,18 +606,22 @@ def renew(server, state, cfg, udid, device, meta, app, end, force):
         say("  %s is open on %s. Trying again later" % (meta["name"], device))
         return
     say("  renewing %s on %s" % (meta["name"], device))
+    deliver(server, state, udid, device, meta, now() if force else end + dt.timedelta(days=1))
+
+def deliver(server, state, udid, device, meta, need_until):
+    """Signs the library's copy of an app again and installs it."""
     with workdir() as d:
         ipa = os.path.join(d, "app.ipa")
         server.download(meta, ipa)
         path = unpack(ipa, d)
         os.remove(ipa)
-        new_end = resign(path, meta["team"], udid, now() if force else end + dt.timedelta(days=1))
+        new_end = resign(path, meta["team"], udid, need_until)
         cert = signer_end(path)
         devicectl("device", "install", "app", "--device", udid, path, timeout=600)
     app = installed(udid)[0].get(meta["id"])
     if not app:
         raise Problem("%s is missing from %s after the install" % (meta["name"], device))
-    state["installed"][udid][meta["id"]] = {"url": app["url"], "certificate_end": cert.isoformat(), "renewed": now().isoformat()}
+    state.setdefault("installed", {}).setdefault(udid, {})[meta["id"]] = {"url": app["url"], "certificate_end": cert.isoformat(), "renewed": now().isoformat()}
     save(STATE, state)
     say("  %s now runs until %s" % (meta["name"], new_end.date()))
 
@@ -404,7 +647,7 @@ def stamp(when):
 def snapshot(server, state, cfg, checked=False):
     """Looks at the library and every device and saves what the app shows. A device out of reach keeps what was seen last."""
     old = load(SNAPSHOT, {})
-    library, before = server.library(), {d["udid"]: d for d in old.get("devices", [])}
+    library, files, before = server.library(), server.files(), {d["udid"]: d for d in old.get("devices", [])}
     def look(device):
         udid, name = device
         last = before.get(udid, {})
@@ -425,7 +668,8 @@ def snapshot(server, state, cfg, checked=False):
         found = list(pool.map(look, paired()))
     result = {"time": stamp(now()), "last_check": stamp(now()) if checked else old.get("last_check"), "certificate_end": stamp(newest_certificate()),
               "place": server.place, "folder": server.folder, "renew_days": cfg["renew_days"], "devices": found,
-              "library": [{"id": m["id"], "name": m["name"], "version": m["version"], "size": m["size"]} for m in sorted(library.values(), key=lambda m: m["name"].lower())]}
+              "library": [{"id": m["id"], "name": m["name"], "version": m["version"], "size": m["size"], "icon": icon(server, m),
+                           "files": sum(f[0] for f in files.get(m["id"], {}).values())} for m in sorted(library.values(), key=lambda m: m["name"].lower())]}
     save(SNAPSHOT, result)
     return result
 
@@ -457,7 +701,8 @@ def check(server, state, cfg):
 
 def status(server, state, cfg):
     now_seen = snapshot(server, state, cfg)
-    say("Library: %d apps, %.0f MB on %s" % (len(now_seen["library"]), sum(a["size"] for a in now_seen["library"]) / 1e6, server.place))
+    say("Library: %d apps, %s and %s of game files on %s" % (len(now_seen["library"]), gigabytes(sum(a["size"] for a in now_seen["library"])),
+                                                            gigabytes(sum(a["files"] for a in now_seen["library"])), server.place))
     for d in now_seen["devices"]:
         say("\n%s  %s%s" % (d["name"], d["udid"], "" if d["reachable"] else "  not monitored" if not d["monitored"] else "  not reachable; last seen %s" % (d["seen"] or "never")[:10]))
         for a in d["apps"] if d["monitored"] else []:
@@ -482,6 +727,15 @@ def main():
         sub.add_parser(name, help=text).add_argument("udid")
     a = sub.add_parser("add", help="put a signed .app or .ipa in the library")
     a.add_argument("files", nargs="+")
+    f = sub.add_parser("files", help="store an app's game files in the library, to put back with install")
+    f.add_argument("id")
+    f.add_argument("folder", nargs="?", help="everything in it is stored")
+    f.add_argument("--to", default="", help="where the folder's files belong in the app's Documents folder")
+    f.add_argument("--list", action="store_true", help="instead of a folder: read lines of source, tab, path in Documents")
+    n = sub.add_parser("install", help="install an app and its game files from the library")
+    n.add_argument("id")
+    n.add_argument("--device", required=True, help="UDID")
+    n.add_argument("--files-only", action="store_true", help="leave the app; put back missing or different game files")
     c = sub.add_parser("library", help="show or set where the IPAs are kept")
     c.add_argument("folder", nargs="?")
     c.add_argument("--server", default="", help="user@host; leave out for a folder on this Mac")
@@ -491,7 +745,6 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(SUPPORT, exist_ok=True)
-    os.makedirs(WORK, exist_ok=True)
     cfg = load(CONFIG, DEFAULTS)
     if args.cmd == "library":
         if args.folder:
@@ -501,6 +754,10 @@ def main():
             cfg = load(CONFIG, DEFAULTS)
         say("%s on %s" % (cfg["folder"], cfg["server"] or "this Mac"))
         return 0
+    if args.cmd == "files":
+        if bool(args.folder) == args.list:
+            ap.error("give a folder or --list")
+        pairs = listed_files(sys.stdin) if args.list else folder_files(os.path.abspath(os.path.expanduser(args.folder)), args.to.strip("/"))
     with open(os.path.join(SUPPORT, "lock"), "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if args.cmd == "check" else 0))
@@ -524,6 +781,20 @@ def main():
                     except Problem as e:
                         say("ERROR: %s" % e)
                         bad = 1
+            elif args.cmd == "files" and args.list and not (bool(cfg["server"]) if cfg["store_files"] is None else cfg["store_files"]):
+                say("The game files were not stored, because the library is on this Mac. Set store_files to true to store them too.")
+            elif args.cmd == "files":
+                keep_files(server, args.id, pairs)
+            elif args.cmd == "install":
+                meta, device = server.library().get(args.id), dict(devices(cfg)).get(args.device)
+                if not meta:
+                    raise Problem("%s is not in the library" % args.id)
+                if not device:
+                    raise Problem("no monitored device has the UDID %s" % args.device)
+                if not args.files_only:
+                    say("  installing %s on %s" % (meta["name"], device))
+                    deliver(server, state, args.device, device, meta, now())
+                put_back(server, args.device, device, meta)
             else:
                 meta, hits = server.library().get(args.id), 0
                 if not meta:

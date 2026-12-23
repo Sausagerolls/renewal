@@ -10,6 +10,9 @@ it over the old one. The app keeps its data.
 Your apps are kept as IPAs in a folder on your Mac or on your own server. From a server, the Mac
 fetches one only for the minutes a renewal takes.
 
+The library can also hold the files an app needs, such as a game's. If the folder you built the app from is
+lost or damaged, Renewal can install the app and its files again from the library alone.
+
 A menu bar app shows which devices and apps are monitored and how long each app has left. The work is done by one Python
 file that uses only what comes with macOS and Xcode.
 
@@ -36,6 +39,7 @@ the days left; the icon changes to a warning when something needs you. **Open Re
 - see which of your apps on a device are not monitored
 - add builds to the library, with **Add App…** or by dropping them on the window
 - renew an app now, or check everything
+- install an app and its game files on a device that does not have them, or put back only the files
 
 It opens at login; you can switch that off in its window. Renewals go on in the background when the app is closed.
 
@@ -45,6 +49,8 @@ It opens at login; you can switch that off in its window. Renewals go on in the 
 renewal add <app or ipa> ...    # put a signed build in the library
 renewal status                  # apps, devices and dates
 renewal renew <bundle id>       # renew one app now
+renewal install <bundle id> --device <UDID>     # install an app and its game files from the library
+renewal files <bundle id> <folder> --to Game    # store a folder that belongs in Documents/Game of the app
 renewal check                   # what the background job runs
 renewal ignore <UDID>           # leave a device alone; "monitor" takes it back
 ./install.sh uninstall
@@ -52,6 +58,20 @@ renewal ignore <UDID>           # leave a device alone; "monitor" takes it back
 
 **Run `renewal add` each time you install a new build of an app.** Renewal installs the copy in the
 library. If it sees that a device got a different build since, it holds off and shows a notification.
+
+## Game files
+
+The launchers below store your game files for you when they copy them to an iPhone or iPad, if your library is on a
+server. They can take many gigabytes, so for a library on this Mac you have to ask for it: set `store_files` to `true`.
+
+- Files that are stored already are not sent again, and every file is checked by its SHA-256, both on the way in and on the way out.
+- Renewal never removes stored files. When a file is replaced, the earlier one moves to `<bundle id>.data.previous`,
+  so a damaged game folder on your Mac does not cost you the good copy.
+- `<bundle id>.data` holds them as ordinary files, with the paths they have in the app's Documents folder.
+- Saved games are not stored. Deleting an app from a device deletes the saves in it.
+
+On the way to a device the files pass through your Mac about 1 GB at a time. If its disk is full, set `work_folder` to a
+folder on another disk that is formatted for the Mac.
 
 ## Once a year: the signing certificate
 
@@ -87,6 +107,13 @@ After you install an app on a device, run:
 
 ```sh
 "$HOME/Library/Application Support/Renewal/renewal.py" add "path/to/Your.app"
+```
+
+To store files that the app needs as well, send one line for each: the file, a tab, and its path in the app's Documents folder.
+
+```sh
+printf '%s\t%s\n' "/games/My Game/data.big" "Game/data.big" |
+  "$HOME/Library/Application Support/Renewal/renewal.py" files com.example.app --list
 ```
 
 These projects do that when you turn on **Keep it from expiring with Renewal**:

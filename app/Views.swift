@@ -31,6 +31,18 @@ struct Notices: View {
     }
 }
 
+struct AppIcon: View {
+    let image: NSImage?, size: CGFloat
+    var body: some View {
+        Group {
+            if let image { Image(nsImage: image).resizable().interpolation(.high) } else { Image(systemName: "app.dashed").resizable().foregroundStyle(.tertiary) }
+        }
+        .frame(width: size, height: size).clipShape(.rect(cornerRadius: size * 0.225, style: .continuous)).accessibilityHidden(true)
+    }
+}
+
+func bytes(_ count: Int) -> String { Int64(count).formatted(.byteCount(style: .file)) }
+
 /// Under the menu bar icon.
 struct Panel: View {
     @ObservedObject var model: Model
@@ -69,7 +81,7 @@ struct Panel: View {
                     if !device.reachable { Text(reach(device)).font(.caption).foregroundStyle(.secondary) }
                     if device.apps.isEmpty { Text("No monitored apps").foregroundStyle(.secondary) }
                     ForEach(device.apps) { app in
-                        HStack { Text(app.name).lineLimit(1); Spacer(); DaysLeft(app: app, renewDays: model.snapshot?.renew_days ?? 30) }.font(.callout)
+                        HStack { AppIcon(image: model.icon(app.id), size: 20); Text(app.name).lineLimit(1); Spacer(); DaysLeft(app: app, renewDays: model.snapshot?.renew_days ?? 30) }.font(.callout)
                     }
                 }
             }
@@ -79,7 +91,12 @@ struct Panel: View {
 
 struct MainView: View {
     @ObservedObject var model: Model
-    @State private var asked: (app: Snapshot.Installed, device: Snapshot.Device)?
+    @State private var asked: Question?
+
+    private struct Question {
+        enum Action { case renew, install, files }
+        var action: Action, id: String, name: String, app: Snapshot.Installed?, device: Snapshot.Device
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -108,9 +125,34 @@ struct MainView: View {
         }
         .frame(minWidth: 520, minHeight: 420)
         .dropDestination(for: URL.self) { files, _ in model.add(files); return !files.isEmpty }
-        .confirmationDialog("Renew \(asked?.app.name ?? "") now?", isPresented: Binding { asked != nil } set: { if !$0 { asked = nil } }) {
-            if let asked { Button("Renew") { model.renew(asked.app, on: asked.device) } }
-        } message: { Text("The copy in the library is signed and installed again. If the app is open on \(asked?.device.name ?? "the device"), it closes. Its data stays.") }
+        .confirmationDialog(title, isPresented: Binding { asked != nil } set: { if !$0 { asked = nil } }) {
+            if let asked {
+                switch asked.action {
+                case .renew: Button("Renew") { if let app = asked.app { model.renew(app, on: asked.device) } }
+                case .install: Button("Install") { model.install(asked.id, asked.name, on: asked.device, filesOnly: false) }
+                case .files: Button("Put Back Files") { model.install(asked.id, asked.name, on: asked.device, filesOnly: true) }
+                }
+            }
+        } message: { Text(message) }
+    }
+
+    private var title: String {
+        guard let asked else { return "" }
+        switch asked.action {
+        case .renew: return "Renew \(asked.name) now?"
+        case .install: return "Install \(asked.name) on \(asked.device.name)?"
+        case .files: return "Put back the game files of \(asked.name)?"
+        }
+    }
+
+    private var message: String {
+        guard let asked else { return "" }
+        let size = model.files(asked.id), keep = "Keep \(asked.device.name) unlocked and connected; a cable is fastest."
+        switch asked.action {
+        case .renew: return "The copy in the library is signed and installed again. If the app is open on \(asked.device.name), it closes. Its data stays."
+        case .install: return size == 0 ? "The library has no game files for this app, so only the app is installed." : "The app and its game files (\(bytes(size))) are copied from the library. \(keep)"
+        case .files: return "Files that are missing or have another size are copied from the library, \(bytes(size)) at most. Close the app first. Saved games stay. \(keep)"
+        }
     }
 
     private func section(_ device: Snapshot.Device) -> some View {
@@ -125,11 +167,24 @@ struct MainView: View {
                 ForEach(device.apps) { app in
                     LabeledContent {
                         DaysLeft(app: app, renewDays: model.snapshot?.renew_days ?? 30)
-                        Button("Renew") { asked = (app, device) }.controlSize(.small).disabled(model.activity != nil || !device.reachable || app.changed)
+                        Button("Renew") { asked = Question(action: .renew, id: app.id, name: app.name, app: app, device: device) }.controlSize(.small).disabled(model.activity != nil || !device.reachable || app.changed)
                             .help(app.changed ? "Add the build on the device to the library first" : "Sign and install this app again now")
+                        Menu {
+                            Button("Put Back Game Files…") { asked = Question(action: .files, id: app.id, name: app.name, app: app, device: device) }.disabled(model.files(app.id) == 0)
+                        } label: { Image(systemName: "ellipsis") }
+                            .menuStyle(.button).controlSize(.small).menuIndicator(.hidden).fixedSize().disabled(model.activity != nil || !device.reachable).accessibilityLabel("More for \(app.name)")
                     } label: {
-                        Text(app.name)
-                        Text(app.changed ? "Different build from the library" : "Until \(app.end.formatted(date: .abbreviated, time: .omitted))")
+                        row(app.id, app.name, app.changed ? "Different build from the library" : "Until \(app.end.formatted(date: .abbreviated, time: .omitted))")
+                    }
+                }
+                let missing = model.missing(on: device)
+                if !missing.isEmpty {
+                    DisclosureGroup("\(missing.count) more in the library, not on this device") {
+                        ForEach(missing) { app in
+                            LabeledContent {
+                                Button("Install…") { asked = Question(action: .install, id: app.id, name: app.name, app: nil, device: device) }.controlSize(.small).disabled(model.activity != nil || !device.reachable)
+                            } label: { row(app.id, app.name, app.id) }
+                        }
                     }
                 }
                 if !device.others.isEmpty {
@@ -142,14 +197,26 @@ struct MainView: View {
         }
     }
 
+    private func row(_ id: String, _ name: String, _ detail: String) -> some View {
+        HStack(spacing: 10) {
+            AppIcon(image: model.icon(id), size: 32)
+            VStack(alignment: .leading, spacing: 1) { Text(name); Text(detail).font(.callout).foregroundStyle(.secondary) }
+        }
+    }
+
     private var library: some View {
         Section {
             LabeledContent {
                 Button("Add App…", action: model.chooseApps).disabled(model.activity != nil)
             } label: {
                 let apps = model.snapshot?.library ?? []
-                Text("\(apps.count) apps, \(Int64(apps.map(\.size).reduce(0, +)).formatted(.byteCount(style: .file)))")
+                Text("\(apps.count) apps, \(bytes(apps.map(\.size).reduce(0, +))), and \(bytes(apps.compactMap(\.files).reduce(0, +))) of game files")
                 Text("\(model.snapshot?.folder ?? "") on \(model.snapshot?.place ?? "this Mac")").textSelection(.enabled)
+            }
+            DisclosureGroup("What is stored") {
+                ForEach(model.snapshot?.library ?? []) { app in
+                    LabeledContent { Text((app.files ?? 0) == 0 ? "No game files" : bytes(app.files ?? 0)).monospacedDigit() } label: { row(app.id, app.name, "App, \(bytes(app.size))") }
+                }
             }
         } header: { Text("Library") } footer: {
             Text("Apps in the library are monitored on every device that has them. Add each new build you install, or drop it on this window.").font(.caption).foregroundStyle(.secondary)
