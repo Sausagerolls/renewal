@@ -10,7 +10,8 @@ it over the old one. The app keeps its data.
 Your apps are kept as IPAs in a folder on your Mac or on your own server. From a server, the Mac
 fetches one only for the minutes a renewal takes.
 
-It is one Python file that uses only what comes with macOS and Xcode.
+A menu bar app shows which devices and apps are monitored and how long each app has left. The work is done by one Python
+file that uses only what comes with macOS and Xcode.
 
 ## Install
 
@@ -26,13 +27,26 @@ To keep the IPAs on a server you reach with an SSH key:
 renewal library --server user@host /path/to/folder
 ```
 
-## Use
+## The app
+
+`install.sh` also builds **Renewal.app** and opens it. Click its icon in the menu bar to see each monitored device, its apps and
+the days left; the icon changes to a warning when something needs you. **Open Renewal** shows a window where you can:
+
+- switch monitoring on or off for each device
+- see which of your apps on a device are not monitored
+- add builds to the library, with **Add App…** or by dropping them on the window
+- renew an app now, or check everything
+
+It opens at login; you can switch that off in its window. Renewals go on in the background when the app is closed.
+
+## Use it from a terminal
 
 ```sh
 renewal add <app or ipa> ...    # put a signed build in the library
 renewal status                  # apps, devices and dates
 renewal renew <bundle id>       # renew one app now
 renewal check                   # what the background job runs
+renewal ignore <UDID>           # leave a device alone; "monitor" takes it back
 ./install.sh uninstall
 ```
 
@@ -59,10 +73,10 @@ so it does not suit App Store or TestFlight apps.
 ## Settings
 
 Optional, in `~/Library/Application Support/Renewal/config.json`. The names and defaults are at the
-top of `renewal.py`. For example, to look after one device only:
+top of `renewal.py`. For example, to renew earlier:
 
 ```json
-{ "devices": ["your device's UDID"], "renew_days": 30 }
+{ "renew_days": 60 }
 ```
 
 The log is `~/Library/Logs/Renewal.log`.
